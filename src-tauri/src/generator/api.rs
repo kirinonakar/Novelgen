@@ -3,6 +3,7 @@ use crate::prompt_templates::{render_template, PromptTemplates};
 use reqwest::{Client, RequestBuilder};
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::fmt;
 use std::sync::LazyLock;
 use std::time::Duration;
 use uuid::Uuid;
@@ -73,24 +74,73 @@ fn is_successful_finish_reason(reason: &str) -> bool {
     )
 }
 
-fn finish_reason_error(context: &str, response_json: &Value) -> Option<String> {
+#[derive(Debug)]
+pub(crate) enum CompletionError {
+    OutputLimit(String),
+    RequestTokenLimit(String),
+    Other(String),
+}
+
+impl fmt::Display for CompletionError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let message = match self {
+            Self::OutputLimit(message)
+            | Self::RequestTokenLimit(message)
+            | Self::Other(message) => message,
+        };
+        f.write_str(message)
+    }
+}
+
+fn finish_reason_error(context: &str, response_json: &Value) -> Option<CompletionError> {
     let reason = finish_reason(response_json)?;
     if is_successful_finish_reason(&reason) {
         return None;
     }
 
     let normalized = reason.to_ascii_lowercase();
-    if normalized.contains("length") || normalized.contains("max_tokens") {
-        return Some(format!(
+    if normalized.contains("length")
+        || normalized.contains("max_tokens")
+        || normalized == "max_output_tokens"
+    {
+        return Some(CompletionError::OutputLimit(format!(
             "{} reached an output or context limit (finish_reason: {}). Check the request token budget and the model/provider limits before retrying.",
             context, reason
-        ));
+        )));
     }
 
-    Some(format!(
+    Some(CompletionError::Other(format!(
         "{} stopped before completion (finish_reason: {}). Retry before continuing.",
         context, reason
-    ))
+    )))
+}
+
+fn chat_api_error(status: reqwest::StatusCode, response: &Value) -> CompletionError {
+    let message = response["error"]["message"]
+        .as_str()
+        .or_else(|| response["message"].as_str())
+        .unwrap_or("Unknown API error (Check API key or parameters)");
+    let error = format!("API Error ({}): {}", status, message);
+    let code = response["error"]["code"].as_str().unwrap_or_default();
+    let message = message.to_ascii_lowercase();
+    if matches!(code, "context_length_exceeded" | "max_tokens_exceeded")
+        || (matches!(status.as_u16(), 400 | 422)
+            && (message.contains("maximum context length")
+                || message.contains("context length exceeded")
+                || message.contains("exceeds the context")
+                || message.contains("context window")
+                || message.contains("prompt is too long")
+                || message.contains("input is too long")
+                || (["max_tokens", "max_completion_tokens", "max_output_tokens"]
+                    .iter()
+                    .any(|name| message.contains(name))
+                    && ["maximum", "must be", "out of range", "exceeds", "less than"]
+                        .iter()
+                        .any(|limit| message.contains(limit)))))
+    {
+        return CompletionError::RequestTokenLimit(error);
+    }
+    CompletionError::Other(error)
 }
 
 #[derive(Deserialize)]
@@ -353,7 +403,7 @@ pub async fn generate_seed_impl(
 
     if status.is_success() {
         if let Some(error_msg) = finish_reason_error("Seed generation", &response_json) {
-            return Err(error_msg);
+            return Err(error_msg.to_string());
         }
         if let Some(content) = response_json["choices"][0]["message"]["content"].as_str() {
             Ok(clean_thought_tags(content))
@@ -369,7 +419,7 @@ pub async fn generate_seed_impl(
     }
 }
 
-pub async fn chat_completion(
+pub(crate) async fn chat_completion(
     api_base: &str,
     provider: &str,
     model_name: &str,
@@ -381,7 +431,7 @@ pub async fn chat_completion(
     max_tokens: u32,
     repetition_penalty: f32,
     thinking_level: &str,
-) -> Result<String, String> {
+) -> Result<String, CompletionError> {
     let client = &*CHAT_CLIENT;
     let url = format!("{}/chat/completions", api_base.trim_end_matches('/'));
 
@@ -401,8 +451,7 @@ pub async fn chat_completion(
     body_map.insert("temperature".to_string(), json!(temp));
     body_map.insert("top_p".to_string(), json!(top_p));
 
-    // Summary/instruction callers supply task-specific budgets. Honor them
-    // without the old 16K floor or Google-only 8K ceiling.
+    // Use the caller's budget within the model's advertised output limit.
     super::output_limits::apply_generation_output_limit(
         &mut body_map,
         api_base,
@@ -429,29 +478,34 @@ pub async fn chat_completion(
     if !bearer.is_empty() {
         request = request.bearer_auth(&bearer);
     }
-    let res = request.send().await.map_err(|e| e.to_string())?;
+    let res = request
+        .send()
+        .await
+        .map_err(|e| CompletionError::Other(e.to_string()))?;
 
     let status = res.status();
     let response_json: Value = res
         .json()
         .await
-        .map_err(|e| format!("Failed to parse response: {}", e))?;
+        .map_err(|e| CompletionError::Other(format!("Failed to parse response: {}", e)))?;
 
     if status.is_success() {
+        if !response_json["error"].is_null() {
+            return Err(chat_api_error(status, &response_json));
+        }
         if let Some(error_msg) = finish_reason_error("Chat completion", &response_json) {
             return Err(error_msg);
         }
         if let Some(content) = response_json["choices"][0]["message"]["content"].as_str() {
             Ok(clean_thought_tags(content))
         } else {
-            Err(format!("Invalid response format: {}", response_json))
+            Err(CompletionError::Other(format!(
+                "Invalid response format: {}",
+                response_json
+            )))
         }
     } else {
-        let err_msg = response_json["error"]["message"]
-            .as_str()
-            .or(response_json["message"].as_str())
-            .unwrap_or_else(|| "Unknown API error (Check API key or parameters)");
-        Err(format!("API Error ({}): {}", status, err_msg))
+        Err(chat_api_error(status, &response_json))
     }
 }
 

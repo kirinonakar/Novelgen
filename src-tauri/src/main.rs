@@ -201,6 +201,7 @@ async fn chat_completion(
         &thinking_level,
     )
     .await
+    .map_err(|error| error.to_string())
 }
 
 #[tauri::command]

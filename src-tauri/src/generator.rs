@@ -8,7 +8,8 @@ mod streams;
 mod text;
 mod types;
 
-pub use api::{chat_completion, fetch_models_impl, generate_seed_impl};
+pub(crate) use api::chat_completion;
+pub use api::{fetch_models_impl, generate_seed_impl};
 pub use checkpoints::prepare_refined_metadata;
 pub use streams::{
     generate_novel_stream, generate_plot_stream, get_next_novel_filename, suggest_next_chapter,

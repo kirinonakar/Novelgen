@@ -1,4 +1,4 @@
-use super::api::chat_completion;
+use super::api::{chat_completion, CompletionError};
 use super::text::{split_text_by_char_budget, summary_input_char_budget};
 use super::types::{ChapterMemory, ClosedArcMemory, NovelMetadata};
 use crate::continuity_json::{
@@ -25,8 +25,48 @@ const REBUILD_SUMMARY_PAUSE_MS_GOOGLE: u64 = 1500;
 const CONTINUITY_UPDATE_MAX_ATTEMPTS: usize = 3;
 const CONTINUITY_UPDATE_RETRY_DELAY_MS: u64 = 1000;
 pub(crate) const CONTINUITY_FALLBACK_WARNING_THRESHOLD: u32 = 3;
-const SUMMARY_OUTPUT_MAX_TOKENS: u32 = 2000;
+const MEMORY_OUTPUT_MAX_TOKENS: u32 = 20_000;
+const SUMMARY_COMPACT_MAX_TOKENS: u32 = 2_000;
+const CONTINUITY_COMPACT_MAX_TOKENS: u32 = 2_400;
+const SUMMARY_SPLIT_MIN_CHARS: usize = 1_200;
 const SUMMARY_MAX_RETRIES: usize = 3;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct MemoryRequestBudget<'a> {
+    max_tokens: u32,
+    thinking_level: &'a str,
+}
+
+impl<'a> MemoryRequestBudget<'a> {
+    fn new(thinking_level: &'a str) -> Self {
+        Self {
+            max_tokens: MEMORY_OUTPUT_MAX_TOKENS,
+            thinking_level,
+        }
+    }
+
+    fn adjust_for_limit(&mut self, error: &CompletionError, compact_max_tokens: u32) -> bool {
+        let previous = *self;
+        match error {
+            CompletionError::RequestTokenLimit(_) => self.max_tokens = compact_max_tokens,
+            CompletionError::OutputLimit(_) => {}
+            CompletionError::Other(_) => return false,
+        }
+        // Preserve explicit opt-outs. Some providers enable reasoning by default.
+        if !matches!(
+            self.thinking_level.trim().to_ascii_lowercase().as_str(),
+            "disable" | "disabled" | "low"
+        ) {
+            self.thinking_level = "low";
+        }
+        *self != previous
+    }
+}
+
+pub(crate) struct ChapterSummary {
+    pub text: String,
+    pub used_excerpts: bool,
+}
 
 async fn summarize_text_with_templates(
     api_base: &str,
@@ -36,8 +76,8 @@ async fn summarize_text_with_templates(
     summary_input: &str,
     language: &str,
     templates: &PromptTemplates,
-    thinking_level: &str,
-) -> Result<String, String> {
+    budget: &mut MemoryRequestBudget<'_>,
+) -> Result<String, CompletionError> {
     let prompt = render_template(
         &templates.chapter_summary,
         &[
@@ -57,31 +97,57 @@ async fn summarize_text_with_templates(
             &prompt,
             0.5,
             0.95,
-            SUMMARY_OUTPUT_MAX_TOKENS,
+            budget.max_tokens,
             1.0,
-            thinking_level,
+            budget.thinking_level,
         )
         .await
         {
             Ok(summary) if !summary.trim().is_empty() => return Ok(summary),
-            Ok(_) => "Empty summary response.".to_string(),
+            Ok(_) => CompletionError::Other("Empty summary response.".to_string()),
             Err(error) => error,
         };
+        if !matches!(error, CompletionError::Other(_)) {
+            if retries == SUMMARY_MAX_RETRIES
+                || !budget.adjust_for_limit(&error, SUMMARY_COMPACT_MAX_TOKENS)
+            {
+                return Err(error);
+            }
+        }
         if retries == SUMMARY_MAX_RETRIES {
-            return Err(format!(
+            return Err(CompletionError::Other(format!(
                 "Summary generation failed after {} retries ({} attempts): {}",
                 SUMMARY_MAX_RETRIES,
                 SUMMARY_MAX_RETRIES + 1,
                 error
-            ));
+            )));
         }
         retries += 1;
         println!(
-            "[Backend] Summary attempt {} failed: {}. Retrying ({}/{})...",
-            retries, error, retries, SUMMARY_MAX_RETRIES
+            "[Backend] Summary attempt {} failed: {}. Retrying ({}/{}) with max_tokens={} and thinking level {:?}...",
+            retries, error, retries, SUMMARY_MAX_RETRIES, budget.max_tokens, budget.thinking_level
         );
         sleep(Duration::from_secs(1)).await;
     }
+}
+
+fn summary_from_excerpts(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let excerpt_len = SUMMARY_SPLIT_MIN_CHARS / 3;
+    let excerpts = if chars.len() <= SUMMARY_SPLIT_MIN_CHARS {
+        text.to_string()
+    } else {
+        [
+            0,
+            (chars.len() - excerpt_len) / 2,
+            chars.len() - excerpt_len,
+        ]
+        .into_iter()
+        .map(|start| chars[start..start + excerpt_len].iter().collect::<String>())
+        .collect::<Vec<_>>()
+        .join("\n…\n")
+    };
+    format!("[Chapter excerpts]\n{excerpts}")
 }
 
 pub(crate) async fn summarize_chapter_with_templates(
@@ -94,7 +160,7 @@ pub(crate) async fn summarize_chapter_with_templates(
     target_tokens: u32,
     templates: &PromptTemplates,
     thinking_level: &str,
-) -> Result<String, String> {
+) -> Result<ChapterSummary, String> {
     let char_budget = summary_input_char_budget(target_tokens);
     let chunks = split_text_by_char_budget(chapter_text, char_budget);
 
@@ -102,57 +168,77 @@ pub(crate) async fn summarize_chapter_with_templates(
         return Err("Cannot summarize an empty chapter.".to_string());
     }
 
-    if chunks.len() == 1 {
-        return summarize_text_with_templates(
-            api_base,
-            provider,
-            model_name,
-            api_key,
-            &chunks[0],
-            language,
-            templates,
-            thinking_level,
-        )
-        .await;
-    }
-
-    println!(
-        "[Backend] Chapter summary input has {} chars; splitting into {} chunks using target_tokens={} ({} chars/chunk).",
-        chapter_text.chars().count(),
-        chunks.len(),
-        target_tokens,
-        char_budget
-    );
-
-    let mut chunk_summaries = Vec::new();
     let total_chunks = chunks.len();
-
-    for (idx, chunk) in chunks.iter().enumerate() {
-        let part_input = format!("[Chapter part {}/{}]\n{}", idx + 1, total_chunks, chunk);
-        let summary = summarize_text_with_templates(
-            api_base,
-            provider,
-            model_name,
-            api_key,
-            &part_input,
-            language,
-            templates,
-            thinking_level,
-        )
-        .await
-        .map_err(|err| {
-            format!(
-                "Summary generation failed for chapter part {}/{}: {}",
-                idx + 1,
-                total_chunks,
-                err
+    let mut budget = MemoryRequestBudget::new(thinking_level);
+    let mut used_excerpts = false;
+    let mut chunk_summaries = Vec::new();
+    for (idx, chunk) in chunks.into_iter().enumerate() {
+        let mut pending = VecDeque::from([(chunk, true)]);
+        let mut summaries = Vec::new();
+        while let Some((part, can_split)) = pending.pop_front() {
+            let input = if total_chunks > 1 {
+                format!("[Chapter part {}/{}]\n{}", idx + 1, total_chunks, part)
+            } else {
+                part.clone()
+            };
+            match summarize_text_with_templates(
+                api_base,
+                provider,
+                model_name,
+                api_key,
+                &input,
+                language,
+                templates,
+                &mut budget,
             )
-        })?;
-
-        chunk_summaries.push(format!("Part {}:\n{}", idx + 1, summary.trim()));
+            .await
+            {
+                Ok(summary) => summaries.push(summary),
+                Err(CompletionError::Other(error)) => {
+                    return Err(if total_chunks > 1 {
+                        format!(
+                            "Summary generation failed for chapter part {}/{}: {}",
+                            idx + 1,
+                            total_chunks,
+                            error
+                        )
+                    } else {
+                        error
+                    });
+                }
+                Err(error) => {
+                    let char_count = part.chars().count();
+                    if can_split && char_count > SUMMARY_SPLIT_MIN_CHARS {
+                        println!(
+                            "[Backend] Summary hit a token limit. Splitting the input: {error}"
+                        );
+                        pending.extend(
+                            split_text_by_char_budget(&part, char_count.div_ceil(2))
+                                .into_iter()
+                                .map(|piece| (piece, false)),
+                        );
+                    } else {
+                        println!(
+                            "[Backend] Summary hit a token limit. Using chapter excerpts: {error}"
+                        );
+                        summaries.push(summary_from_excerpts(&part));
+                        used_excerpts = true;
+                    }
+                }
+            }
+        }
+        let summary = summaries.join("\n\n");
+        chunk_summaries.push(if total_chunks > 1 {
+            format!("Part {}:\n{}", idx + 1, summary.trim())
+        } else {
+            summary
+        });
     }
 
-    Ok(chunk_summaries.join("\n\n"))
+    Ok(ChapterSummary {
+        text: chunk_summaries.join("\n\n"),
+        used_excerpts,
+    })
 }
 
 fn format_chapter_memories(chapters: &VecDeque<ChapterMemory>) -> String {
@@ -872,6 +958,7 @@ async fn update_continuity_memory(
     };
 
     let mut retry_feedback: Option<String> = None;
+    let mut budget = MemoryRequestBudget::new(thinking_level);
 
     for attempt in 0..CONTINUITY_UPDATE_MAX_ATTEMPTS {
         let prompt = if let Some(feedback) = &retry_feedback {
@@ -895,9 +982,9 @@ async fn update_continuity_memory(
             &prompt,
             0.2,
             0.9,
-            2400,
+            budget.max_tokens,
             1.0,
-            thinking_level,
+            budget.thinking_level,
         )
         .await
         {
@@ -933,6 +1020,22 @@ async fn update_continuity_memory(
                 return fallback_payload();
             }
             Err(error) => {
+                if !matches!(error, CompletionError::Other(_)) {
+                    if attempt + 1 < CONTINUITY_UPDATE_MAX_ATTEMPTS
+                        && budget.adjust_for_limit(&error, CONTINUITY_COMPACT_MAX_TOKENS)
+                    {
+                        println!(
+                            "[Backend] Continuity update hit a token limit: {}. Retrying with max_tokens={} and thinking level {:?}...",
+                            error, budget.max_tokens, budget.thinking_level
+                        );
+                        // Keep the request shorter after a token limit.
+                        retry_feedback = None;
+                        sleep(Duration::from_millis(CONTINUITY_UPDATE_RETRY_DELAY_MS)).await;
+                        continue;
+                    }
+                    println!("[Backend] Continuity update hit a token limit. Using conservative memory: {error}");
+                    return fallback_payload();
+                }
                 if attempt + 1 < CONTINUITY_UPDATE_MAX_ATTEMPTS {
                     println!(
                         "[Backend] Continuity update attempt {} failed: {}. Retrying...",

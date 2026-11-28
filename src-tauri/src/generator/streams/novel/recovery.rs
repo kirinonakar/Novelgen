@@ -133,10 +133,13 @@ impl NovelSession {
                     }
                 };
 
+                if summary.used_excerpts {
+                    self.warn_summary_excerpts(ch);
+                }
                 let continuity_fallback_used = apply_chapter_memory_update(
                     &mut self.metadata,
                     ch,
-                    summary,
+                    summary.text,
                     self.params.total_chapters,
                     &self.arc_boundaries,
                     &self.params.api_base,
@@ -309,10 +312,13 @@ impl NovelSession {
             }
         };
 
+        if summary.used_excerpts {
+            self.warn_summary_excerpts(ch);
+        }
         let continuity_fallback_used = apply_chapter_memory_update(
             &mut self.metadata,
             ch,
-            summary,
+            summary.text,
             self.params.total_chapters,
             &self.arc_boundaries,
             &self.params.api_base,
@@ -345,5 +351,16 @@ impl NovelSession {
                 .full(&self.full_text, false, None, Some(warning));
         }
         Ok(())
+    }
+
+    fn warn_summary_excerpts(&self, chapter: u32) {
+        let _ = self.events.full(
+            &self.full_text,
+            false,
+            None,
+            Some(format!(
+                "⚠️ Chapter {chapter} summary hit the token limit. Continuing with excerpts from the chapter."
+            )),
+        );
     }
 }

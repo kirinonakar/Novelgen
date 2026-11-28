@@ -34,6 +34,28 @@ fn completion(content: &str, stream: bool) -> String {
     }
 }
 
+fn limited_completion(reason: &str) -> String {
+    json!({"choices": [{
+        "message": {"content": "", "reasoning_content": "Unfinished reasoning"},
+        "finish_reason": reason
+    }]})
+    .to_string()
+}
+
+fn continuity_response() -> String {
+    completion(
+        &json!({
+            "story_state": ["OPEN: rescued the prisoner"],
+            "character_state": ["Hero: healthy"], "relationship_state": [],
+            "current_arc": ["ARC: escape"], "current_arc_keywords": ["escape"],
+            "recent_scene_patterns": [], "close_current_arc": false,
+            "closed_arc_summary": [], "closed_arc_keywords": []
+        })
+        .to_string(),
+        false,
+    )
+}
+
 fn params(base: &str, filename: &str, text: &str, meta: &NovelMetadata) -> NovelGenerationParams {
     let mut value = serde_json::to_value(meta).unwrap();
     value.as_object_mut().unwrap().extend(
@@ -51,39 +73,11 @@ fn params(base: &str, filename: &str, text: &str, meta: &NovelMetadata) -> Novel
     serde_json::from_value(value).unwrap()
 }
 
-#[tokio::test]
-async fn failed_summary_retries_only_previous_chapter_and_preserves_saved_context() {
+async fn mock_completions(
+    responses: Vec<(u16, String)>,
+) -> (String, tokio::task::JoinHandle<Vec<Value>>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}/v1", listener.local_addr().unwrap());
-    let continuity = json!({
-        "story_state": ["OPEN: rescued the prisoner"],
-        "character_state": ["Hero: healthy"], "relationship_state": [],
-        "current_arc": ["ARC: escape"], "current_arc_keywords": ["escape"],
-        "recent_scene_patterns": [], "close_current_arc": false,
-        "closed_arc_summary": [], "closed_arc_keywords": []
-    })
-    .to_string();
-    let mut responses = vec![(200, completion("Ninth chapter: rescue.", true))];
-    // Both the original summary and its first recovery attempt fail.
-    responses.extend((0..8).map(|_| {
-        (
-            503,
-            json!({"error": {"message": "test summary failure"}}).to_string(),
-        )
-    }));
-    // The next recovery succeeds on its third retry after an empty response,
-    // an API failure, and malformed JSON.
-    responses.extend([
-        (200, completion("   ", false)),
-        (
-            503,
-            json!({"error": {"message": "temporary summary failure"}}).to_string(),
-        ),
-        (200, "invalid JSON".to_string()),
-        (200, completion("Recovered ninth summary", false)),
-        (200, completion(&continuity, false)),
-        (200, completion("Tenth chapter: escape.", true)),
-    ]);
     let server = tokio::spawn(async move {
         let mut requests = Vec::new();
         let mut responses = responses.into_iter();
@@ -141,6 +135,33 @@ async fn failed_summary_retries_only_previous_chapter_and_preserves_saved_contex
         }
         requests
     });
+    (base, server)
+}
+
+#[tokio::test]
+async fn failed_summary_retries_only_previous_chapter_and_preserves_saved_context() {
+    let mut responses = vec![(200, completion("Ninth chapter: rescue.", true))];
+    // Both the original summary and its first recovery attempt fail.
+    responses.extend((0..8).map(|_| {
+        (
+            503,
+            json!({"error": {"message": "test summary failure"}}).to_string(),
+        )
+    }));
+    // The next recovery succeeds on its third retry after an empty response,
+    // an API failure, and malformed JSON.
+    responses.extend([
+        (200, completion("   ", false)),
+        (
+            503,
+            json!({"error": {"message": "temporary summary failure"}}).to_string(),
+        ),
+        (200, "invalid JSON".to_string()),
+        (200, completion("Recovered ninth summary", false)),
+        (200, continuity_response()),
+        (200, completion("Tenth chapter: escape.", true)),
+    ]);
+    let (base, server) = mock_completions(responses).await;
     let novel = TestNovel(format!("novel_recovery_test_{}.txt", uuid::Uuid::new_v4()));
     let mut meta = NovelMetadata::new("English", 10, "seed");
     meta.current_chapter = 8;
@@ -221,4 +242,125 @@ async fn failed_summary_retries_only_previous_chapter_and_preserves_saved_contex
         .as_str()
         .unwrap()
         .contains("Recovered ninth summary"));
+}
+
+fn saved_eighth_chapter() -> NovelMetadata {
+    let mut meta = NovelMetadata::new("English", 10, "seed");
+    meta.current_chapter = 8;
+    meta.target_tokens = 1000;
+    meta.recent_chapters.push_back(ChapterMemory {
+        chapter: 8,
+        summary: "Saved eighth summary.".into(),
+    });
+    meta
+}
+
+#[tokio::test]
+async fn reasoning_limit_retries_memory_with_twenty_thousand_tokens_and_lower_effort() {
+    let (base, server) = mock_completions(vec![
+        (200, completion("Ninth chapter: rescue.", true)),
+        (200, limited_completion("length")),
+        (200, completion("The prisoner escaped.", false)),
+        (200, limited_completion("MAX_TOKENS")),
+        (200, continuity_response()),
+        (200, completion("Tenth chapter: escape.", true)),
+    ])
+    .await;
+    let novel = TestNovel(format!("novel_recovery_test_{}.txt", uuid::Uuid::new_v4()));
+    let mut config = params(
+        &base,
+        &novel.0,
+        "Chapter 8\nSaved eighth chapter.\n",
+        &saved_eighth_chapter(),
+    );
+    config.thinking_level = "high".into();
+    let result = timeout(
+        Duration::from_secs(15),
+        generate_novel_stream(
+            config,
+            tauri::ipc::Channel::new(|_| Ok(())),
+            Arc::new(AtomicBool::new(false)),
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(result.error.is_none(), "{:?}", result.error);
+    assert_eq!(result.metadata.current_chapter, 10);
+    let requests = server.await.unwrap();
+    for request in &requests[1..5] {
+        assert_eq!(request["max_tokens"], 20_000);
+    }
+    for (request, effort) in requests[1..5].iter().zip(["high", "low", "high", "low"]) {
+        assert_eq!(request["reasoning_effort"], effort);
+    }
+    assert_eq!(requests[5]["reasoning_effort"], "high");
+    assert!(requests[5]["messages"][1]["content"]
+        .as_str()
+        .unwrap()
+        .contains("The prisoner escaped."));
+}
+
+#[tokio::test]
+async fn persistent_context_limit_splits_summary_and_keeps_excerpts_from_failed_part() {
+    let chapter = format!("{}{}", "가".repeat(1500), "끝".repeat(1500));
+    let context_error = json!({"error": {
+        "code": "context_length_exceeded", "message": "Maximum context length exceeded"
+    }})
+    .to_string();
+    let (base, server) = mock_completions(vec![
+        (200, completion(&chapter, true)),
+        (400, context_error.clone()),
+        (400, context_error),
+        (200, completion("Summary of the first half.", false)),
+        (200, limited_completion("length")),
+        (200, continuity_response()),
+        (200, completion("Tenth chapter: escape.", true)),
+    ])
+    .await;
+    let novel = TestNovel(format!("novel_recovery_test_{}.txt", uuid::Uuid::new_v4()));
+    let config = params(
+        &base,
+        &novel.0,
+        "Chapter 8\nSaved eighth chapter.\n",
+        &saved_eighth_chapter(),
+    );
+    let warned = Arc::new(AtomicBool::new(false));
+    let saw_warning = warned.clone();
+    let result = timeout(
+        Duration::from_secs(15),
+        generate_novel_stream(
+            config,
+            tauri::ipc::Channel::new(move |response| {
+                if let tauri::ipc::InvokeResponseBody::Json(body) = response {
+                    if body.contains("Continuing with excerpts from the chapter") {
+                        saw_warning.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
+                Ok(())
+            }),
+            Arc::new(AtomicBool::new(false)),
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(result.error.is_none(), "{:?}", result.error);
+    assert_eq!(result.metadata.current_chapter, 10);
+    assert!(warned.load(std::sync::atomic::Ordering::Relaxed));
+    let summary = &result.metadata.recent_chapters.back().unwrap().summary;
+    assert!(summary.contains("Summary of the first half."));
+    assert!(summary.contains("[Chapter excerpts]\n끝"));
+    assert!(summary.chars().count() < 1_300);
+    let requests = server.await.unwrap();
+    assert_eq!(requests[1]["max_tokens"], 20_000);
+    assert_eq!(requests[2]["max_tokens"], 2_000);
+    let first = requests[3]["messages"][1]["content"].as_str().unwrap();
+    let second = requests[4]["messages"][1]["content"].as_str().unwrap();
+    assert!(first.contains('가') && !first.contains('끝'));
+    assert!(second.contains('끝') && !second.contains('가'));
+    assert!(requests[6]["messages"][1]["content"]
+        .as_str()
+        .unwrap()
+        .contains("Summary of the first half."));
 }
