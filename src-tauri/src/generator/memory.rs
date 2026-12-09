@@ -842,9 +842,13 @@ mod recovery_tests {
     fn token_limit_retry_uses_provider_safe_lowest_level() {
         for (provider, model, expected) in [
             ("Google", "gemma-4-31b-it", "minimal"),
+            ("Google", "gemini-3.6-flash", "minimal"),
+            ("Google", "gemini-3.1-flash-lite", "minimal"),
             ("Google", "gemini-3.8-flash", "low"),
             ("Cerebras", "gemma-4-31b", "none"),
+            ("Cerebras", "qwen-3.8-27b", "none"),
             ("Cerebras", "gpt-oss-120b", "low"),
+            ("Cerebras", "zai-glm-5.3-flash", "low"),
             ("Unsloth Desktop", "gemma-4-31b-it", "none"),
             ("LM Studio", "qwen/qwen3.5-35b-a3b", "low"),
         ] {

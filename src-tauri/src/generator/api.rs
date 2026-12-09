@@ -229,7 +229,15 @@ pub const ZEN_MODELS: &[&str] = &[
     "deepseek-v4-flash",
 ];
 
-pub const CEREBRAS_MODELS: &[&str] = &["gemma-4-31b", "gpt-oss-120b", "zai-glm-4.7"];
+pub const CEREBRAS_MODELS: &[&str] = &[
+    "gemma-4-31b",
+    "gpt-oss-120b",
+    "qwen-3.8-27b",
+    "zai-glm-4.7",
+    "zai-glm-5.3-flash",
+    "kimi-k3",
+    "kimi-k3.1-pro",
+];
 
 /// Maps saved/UI values to canonical levels. "disable"/"disabled" are legacy
 /// values kept for existing saved settings.
@@ -314,9 +322,12 @@ fn apply_google_thinking_level(
 
     let is_gemini_3_pro = model.contains("gemini-3-pro");
     let effort = match level {
-        // Gemini 3 and newer cannot disable reasoning. `low` is supported by
-        // every current Gemini family, unlike `minimal`.
-        "none" => "low",
+        // Gemini 2.5 Flash is handled above. For models that cannot disable
+        // reasoning, use the lowest level the model actually supports.
+        "none" => match google_minimal_support(&model) {
+            Some(true) => "minimal",
+            _ => "low",
+        },
         "minimal" => match google_minimal_support(&model) {
             Some(false) => "low",
             _ => "minimal",
@@ -343,14 +354,21 @@ fn apply_google_thinking_level(
 }
 
 fn google_minimal_support(model: &str) -> Option<bool> {
-    if model.contains("gemini-3.6") || model.contains("gemini-3.5-flash-lite") {
-        Some(true)
-    } else if model.contains("gemini-4")
-        || model.contains("gemini-3.8")
-        || model.contains("pro")
+    if model.contains("pro")
         || model.contains("gemini-2.5")
+        || model.contains("gemini-3.8")
+        || model.contains("gemini-4-hydrogen")
+        || model.contains("gemini-4-neon")
+        || model.contains("gemini-4-carbon")
+        || model.contains("gemini-4-argon")
     {
         Some(false)
+    } else if model.contains("gemini-3.6-flash")
+        || model.contains("gemini-3.5-flash-lite")
+        || model.contains("gemini-3.1-flash-lite")
+        || model.contains("gemini-3-flash")
+    {
+        Some(true)
     } else {
         None
     }
@@ -359,12 +377,14 @@ fn google_minimal_support(model: &str) -> Option<bool> {
 fn google_xhigh_support(model: &str) -> Option<bool> {
     if model.contains("neon") || model.contains("hydrogen") {
         Some(true)
-    } else if model.contains("gemini-4")
+    } else if model.contains("gemini-4-carbon")
+        || model.contains("gemini-4-argon")
         || model.contains("gemini-3.8")
         || model.contains("gemini-3.6")
         || model.contains("gemini-3.5")
         || model.contains("gemini-3.1")
         || model.contains("gemini-3-pro")
+        || model.contains("gemini-3-flash")
         || model.contains("gemini-2.5")
     {
         Some(false)
@@ -373,22 +393,69 @@ fn google_xhigh_support(model: &str) -> Option<bool> {
     }
 }
 
-/// Cerebras accepts only top-level `reasoning_effort` values. Its Gemma and
-/// GLM deployments support `none` to disable reasoning; GPT-OSS starts at
-/// `low`. `minimal`, `xhigh`, and `max` are not part of the shared API enum.
+/// Cerebras exposes only top-level `reasoning_effort`, and each model family
+/// supports a different subset. Unknown models keep valid values unchanged and
+/// only translate levels that Cerebras does not define.
+#[derive(Clone, Copy)]
+enum CerebrasReasoningSupport {
+    NoneLowMediumHigh,
+    LowMediumHigh,
+    LowHighMax,
+    LowMediumHighMax,
+}
+
+fn cerebras_reasoning_support(model: &str) -> Option<CerebrasReasoningSupport> {
+    if model.contains("gemma") || model.contains("qwen") || model.contains("glm-4.7") {
+        Some(CerebrasReasoningSupport::NoneLowMediumHigh)
+    } else if model.contains("gpt-oss") {
+        Some(CerebrasReasoningSupport::LowMediumHigh)
+    } else if model.contains("kimi-k3.1") || model.contains("kimi-k3-1") {
+        Some(CerebrasReasoningSupport::LowMediumHighMax)
+    } else if model.contains("glm-5.3") || model.contains("kimi-k3") {
+        Some(CerebrasReasoningSupport::LowHighMax)
+    } else {
+        None
+    }
+}
+
 fn apply_cerebras_thinking_level(
     body_map: &mut serde_json::Map<String, Value>,
     model_name: &str,
     level: &str,
 ) {
     let model = model_name.trim().to_ascii_lowercase();
-    let supports_none = model.contains("gemma") || model.contains("glm-4.7");
-    let effort = match level {
-        "none" | "minimal" if supports_none => "none",
-        "none" | "minimal" => "low",
-        "low" | "medium" | "high" => level,
-        "xhigh" | "max" => "high",
-        _ => return,
+    let effort = match cerebras_reasoning_support(&model) {
+        Some(CerebrasReasoningSupport::NoneLowMediumHigh) => match level {
+            "none" | "minimal" => "none",
+            "low" | "medium" | "high" => level,
+            "xhigh" | "max" => "high",
+            _ => return,
+        },
+        Some(CerebrasReasoningSupport::LowMediumHigh) => match level {
+            "none" | "minimal" => "low",
+            "low" | "medium" | "high" => level,
+            "xhigh" | "max" => "high",
+            _ => return,
+        },
+        Some(CerebrasReasoningSupport::LowHighMax) => match level {
+            "none" | "minimal" | "low" => "low",
+            "medium" | "high" => "high",
+            "xhigh" | "max" => "max",
+            _ => return,
+        },
+        Some(CerebrasReasoningSupport::LowMediumHighMax) => match level {
+            "none" | "minimal" => "low",
+            "low" | "medium" | "high" => level,
+            "xhigh" | "max" => "max",
+            _ => return,
+        },
+        None => match level {
+            "none" => "none",
+            "minimal" => "low",
+            "low" | "medium" | "high" => level,
+            "xhigh" | "max" => "max",
+            _ => return,
+        },
     };
     set_mapped_reasoning_effort(body_map, "Cerebras", model_name, level, effort);
 }
@@ -460,13 +527,16 @@ pub(crate) fn lower_thinking_level_for_retry(
     let provider = provider.trim();
     let model = model_name.trim().to_ascii_lowercase();
     Some(if provider.eq_ignore_ascii_case("Google") {
-        if model.contains("gemma") {
+        if model.contains("gemma") || google_minimal_support(&model) == Some(true) {
             "minimal"
         } else {
             "low"
         }
     } else if provider.eq_ignore_ascii_case("Cerebras") {
-        if model.contains("gemma") || model.contains("glm-4.7") {
+        if matches!(
+            cerebras_reasoning_support(&model),
+            Some(CerebrasReasoningSupport::NoneLowMediumHigh)
+        ) {
             "none"
         } else {
             "low"
@@ -871,11 +941,28 @@ mod tests {
             ("gpt-oss-120b", "none", "low"),
             ("gpt-oss-120b", "minimal", "low"),
             ("gpt-oss-120b", "medium", "medium"),
+            ("gpt-oss-120b", "max", "high"),
+            ("qwen-3.8-27b", "none", "none"),
+            ("qwen-3.8-27b", "minimal", "none"),
+            ("qwen-3.8-27b", "medium", "medium"),
+            ("qwen-3.8-27b", "xhigh", "high"),
             ("zai-glm-4.7", "none", "none"),
             ("zai-glm-4.7", "minimal", "none"),
             ("zai-glm-4.7", "xhigh", "high"),
             ("zai-glm-5.3-flash", "none", "low"),
-            ("zai-glm-5.3-flash", "max", "high"),
+            ("zai-glm-5.3-flash", "medium", "high"),
+            ("zai-glm-5.3-flash", "high", "high"),
+            ("zai-glm-5.3-flash", "xhigh", "max"),
+            ("zai-glm-5.3-flash", "max", "max"),
+            ("kimi-k3", "none", "low"),
+            ("kimi-k3", "medium", "high"),
+            ("kimi-k3", "max", "max"),
+            ("kimi-k3.1-pro", "none", "low"),
+            ("kimi-k3.1-pro", "medium", "medium"),
+            ("kimi-k3.1-pro", "max", "max"),
+            ("kimi-k3.1-pro", "xhigh", "max"),
+            ("unknown-cerebras-model", "none", "none"),
+            ("unknown-cerebras-model", "max", "max"),
         ] {
             let mut body = serde_json::Map::new();
             apply_thinking_level(&mut body, "Cerebras", model, level);
@@ -998,13 +1085,28 @@ mod tests {
             ("gemini-3-pro-preview", "minimal", "low"),
             ("gemini-3-pro-preview", "medium", "high"),
             ("gemini-3-pro-preview", "xhigh", "high"),
+            ("gemini-3.1-pro-preview", "none", "low"),
+            ("gemini-3.1-pro-preview", "minimal", "low"),
             ("gemini-3.1-pro-preview", "medium", "medium"),
+            ("gemini-3.6-flash", "none", "minimal"),
             ("gemini-3.6-flash", "minimal", "minimal"),
+            ("gemini-3.6-flash", "xhigh", "high"),
+            ("gemini-3.5-flash-lite", "none", "minimal"),
+            ("gemini-3.1-flash-lite", "none", "minimal"),
+            ("gemini-3-flash", "none", "minimal"),
+            ("gemini-3-flash", "xhigh", "high"),
+            ("gemini-3.8-flash", "none", "low"),
             ("gemini-3.8-flash", "minimal", "low"),
+            ("gemini-3.8-flash", "xhigh", "high"),
+            ("gemini-4-carbon", "none", "low"),
             ("gemini-4-carbon", "minimal", "low"),
             ("gemini-4-carbon", "xhigh", "high"),
+            ("gemini-4-hydrogen", "none", "low"),
             ("gemini-4-hydrogen", "xhigh", "xhigh"),
             ("gemini-4-hydrogen", "max", "xhigh"),
+            ("gemini-4-future", "minimal", "minimal"),
+            ("gemini-4-future", "xhigh", "xhigh"),
+            ("gemini-4-future", "max", "xhigh"),
         ] {
             let mut body = serde_json::Map::new();
             apply_thinking_level(&mut body, "Google", model, level);
@@ -1043,6 +1145,10 @@ mod tests {
             Some("minimal")
         );
         assert_eq!(
+            lower_thinking_level_for_retry("Google", "gemini-3.6-flash", "high"),
+            Some("minimal")
+        );
+        assert_eq!(
             lower_thinking_level_for_retry("Google", "gemini-3.8-flash", "xhigh"),
             Some("low")
         );
@@ -1051,7 +1157,15 @@ mod tests {
             Some("none")
         );
         assert_eq!(
+            lower_thinking_level_for_retry("Cerebras", "qwen-3.8-27b", "high"),
+            Some("none")
+        );
+        assert_eq!(
             lower_thinking_level_for_retry("Cerebras", "gpt-oss-120b", "high"),
+            Some("low")
+        );
+        assert_eq!(
+            lower_thinking_level_for_retry("Cerebras", "zai-glm-5.3-flash", "high"),
             Some("low")
         );
         assert_eq!(
