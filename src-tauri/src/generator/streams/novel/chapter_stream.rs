@@ -63,6 +63,7 @@ impl NovelSession {
         apply_thinking_level(
             &mut body_map,
             &self.params.provider,
+            &self.params.model_name,
             &self.params.thinking_level,
         );
 

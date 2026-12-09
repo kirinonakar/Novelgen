@@ -62,7 +62,7 @@ pub async fn generate_plot_stream(
         body_map.insert("repetition_penalty".to_string(), json!(repetition_penalty));
     }
 
-    apply_thinking_level(&mut body_map, provider, thinking_level);
+    apply_thinking_level(&mut body_map, provider, model_name, thinking_level);
 
     let mut full_text = String::new();
     let mut continuation_count = 0;
