@@ -239,10 +239,11 @@ pub(crate) fn apply_thinking_level(
     let level = thinking_level.trim().to_ascii_lowercase();
     if provider.trim().eq_ignore_ascii_case("OpenRouter") {
         match level.as_str() {
-            "disable" | "disabled" => {
+            // "disable"/"disabled" are legacy values kept for saved settings.
+            "none" | "disable" | "disabled" => {
                 body_map.insert("reasoning".to_string(), json!({ "enabled": false }));
             }
-            "low" | "medium" | "high" | "xhigh" | "max" => {
+            "minimal" | "low" | "medium" | "high" | "xhigh" | "max" => {
                 body_map.insert("reasoning".to_string(), json!({ "effort": level }));
             }
             _ => {}
@@ -250,14 +251,15 @@ pub(crate) fn apply_thinking_level(
         return;
     }
     match level.as_str() {
-        "disable" | "disabled" => {
+        // "disable"/"disabled" are legacy values kept for saved settings.
+        "none" | "disable" | "disabled" => {
             if provider.trim().eq_ignore_ascii_case("Unsloth Desktop") {
                 body_map.insert("enable_thinking".to_string(), json!(false));
             } else {
                 body_map.insert("thinking".to_string(), json!({ "type": "disabled" }));
             }
         }
-        "low" | "medium" | "high" | "xhigh" | "max" => {
+        "minimal" | "low" | "medium" | "high" | "xhigh" | "max" => {
             body_map.insert("reasoning_effort".to_string(), json!(level));
         }
         _ => {}
@@ -592,23 +594,25 @@ mod tests {
     }
 
     #[test]
-    fn disable_thinking_level_uses_disabled_thinking_object() {
-        let mut body = serde_json::Map::new();
+    fn none_thinking_level_uses_disabled_thinking_object() {
+        for level in ["none", "disable", "disabled"] {
+            let mut body = serde_json::Map::new();
 
-        apply_thinking_level(&mut body, "LM Studio", "disable");
+            apply_thinking_level(&mut body, "LM Studio", level);
 
-        assert_eq!(
-            body.get("thinking"),
-            Some(&serde_json::json!({ "type": "disabled" }))
-        );
-        assert!(!body.contains_key("reasoning_effort"));
+            assert_eq!(
+                body.get("thinking"),
+                Some(&serde_json::json!({ "type": "disabled" }))
+            );
+            assert!(!body.contains_key("reasoning_effort"));
+        }
     }
 
     #[test]
-    fn unsloth_disable_uses_enable_thinking_false() {
+    fn unsloth_none_uses_enable_thinking_false() {
         let mut body = serde_json::Map::new();
 
-        apply_thinking_level(&mut body, "Unsloth Desktop", "disable");
+        apply_thinking_level(&mut body, "Unsloth Desktop", "none");
 
         assert_eq!(body.get("enable_thinking"), Some(&Value::Bool(false)));
         assert!(!body.contains_key("thinking"));
@@ -617,7 +621,7 @@ mod tests {
 
     #[test]
     fn named_thinking_levels_use_reasoning_effort() {
-        for level in ["low", "medium", "high", "xhigh", "max"] {
+        for level in ["minimal", "low", "medium", "high", "xhigh", "max"] {
             let mut body = serde_json::Map::new();
 
             apply_thinking_level(&mut body, "LM Studio", level);
@@ -633,7 +637,9 @@ mod tests {
     #[test]
     fn openrouter_thinking_uses_unified_reasoning_parameters() {
         for (level, expected) in [
+            ("none", serde_json::json!({ "enabled": false })),
             ("disable", serde_json::json!({ "enabled": false })),
+            ("minimal", serde_json::json!({ "effort": "minimal" })),
             ("low", serde_json::json!({ "effort": "low" })),
             ("medium", serde_json::json!({ "effort": "medium" })),
             ("high", serde_json::json!({ "effort": "high" })),

@@ -1,5 +1,5 @@
 export type ApiProvider = 'LM Studio' | 'Unsloth Desktop' | 'Google' | 'Ollama' | 'Ollama Cloud' | 'OpenCode Go' | 'Zen' | 'Cerebras' | 'OpenRouter';
-export type ThinkingLevel = 'default' | 'disable' | 'low' | 'medium' | 'high' | 'xhigh' | 'max';
+export type ThinkingLevel = 'default' | 'none' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max';
 export type Language = 'Korean' | 'Japanese' | 'English';
 export type ThemeMode = 'light' | 'dark';
 export type TextDropTarget = 'systemPrompt' | 'seed' | 'plot' | 'novel';

@@ -58,7 +58,7 @@ export const CEREBRAS_MODELS = [
     'zai-glm-4.7',
 ];
 
-export const THINKING_LEVELS: ThinkingLevel[] = ['default', 'disable', 'low', 'medium', 'high', 'xhigh', 'max'];
+export const THINKING_LEVELS: ThinkingLevel[] = ['default', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
 
 type GenerationSettings = Pick<GenerationParamsViewState, 'language' | 'totalChapters' | 'targetTokens'>;
 
@@ -81,7 +81,10 @@ export function asApiProvider(value: string | null | undefined): ApiProvider | n
 }
 
 export function asThinkingLevel(value: string | null | undefined): ThinkingLevel {
-    return THINKING_LEVELS.find(level => level === value) || 'default';
+    const normalized = value?.trim().toLowerCase();
+    // Older saved settings used "disable"; treat it as the new "none".
+    if (normalized === 'disable' || normalized === 'disabled') return 'none';
+    return THINKING_LEVELS.find(level => level === normalized) || 'default';
 }
 
 function readBoolean(key: string): boolean {

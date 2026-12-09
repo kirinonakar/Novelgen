@@ -52,10 +52,11 @@ impl<'a> MemoryRequestBudget<'a> {
             CompletionError::OutputLimit(_) => {}
             CompletionError::Other(_) => return false,
         }
-        // Preserve explicit opt-outs. Some providers enable reasoning by default.
+        // Preserve explicit opt-outs and the lowest effort levels. Some
+        // providers enable reasoning by default.
         if !matches!(
             self.thinking_level.trim().to_ascii_lowercase().as_str(),
-            "disable" | "disabled" | "low"
+            "none" | "disable" | "disabled" | "minimal" | "low"
         ) {
             self.thinking_level = "low";
         }
