@@ -112,7 +112,7 @@ function ApiSettingsCard({
                     id="thinking-level"
                     className="inputbox"
                     value={apiSettings.thinkingLevel}
-                    title="default omits thinking parameters; none disables thinking; minimal uses the lowest reasoning effort"
+                    title="default omits thinking parameters; none disables thinking when supported; unsupported levels may be mapped to the closest provider/model value"
                     onChange={event => actions.onThinkingLevelChange(event.currentTarget.value as ThinkingLevel)}
                 >
                     <option value="default">default</option>

@@ -1,4 +1,4 @@
-use super::api::{chat_completion, CompletionError};
+use super::api::{chat_completion, lower_thinking_level_for_retry, CompletionError};
 use super::text::{split_text_by_char_budget, summary_input_char_budget};
 use super::types::{ChapterMemory, ClosedArcMemory, NovelMetadata};
 use crate::continuity_json::{
@@ -35,13 +35,17 @@ const SUMMARY_MAX_RETRIES: usize = 3;
 struct MemoryRequestBudget<'a> {
     max_tokens: u32,
     thinking_level: &'a str,
+    provider: &'a str,
+    model_name: &'a str,
 }
 
 impl<'a> MemoryRequestBudget<'a> {
-    fn new(thinking_level: &'a str) -> Self {
+    fn new(thinking_level: &'a str, provider: &'a str, model_name: &'a str) -> Self {
         Self {
             max_tokens: MEMORY_OUTPUT_MAX_TOKENS,
             thinking_level,
+            provider,
+            model_name,
         }
     }
 
@@ -52,13 +56,13 @@ impl<'a> MemoryRequestBudget<'a> {
             CompletionError::OutputLimit(_) => {}
             CompletionError::Other(_) => return false,
         }
-        // Preserve explicit opt-outs and the lowest effort levels. Some
-        // providers enable reasoning by default.
-        if !matches!(
-            self.thinking_level.trim().to_ascii_lowercase().as_str(),
-            "none" | "disable" | "disabled" | "minimal" | "low"
-        ) {
-            self.thinking_level = "low";
+        // Lower only an explicitly high level, and only to a level the
+        // provider/model can actually accept. `default` stays unset so a retry
+        // does not silently introduce an explicit thinking parameter.
+        if let Some(level) =
+            lower_thinking_level_for_retry(self.provider, self.model_name, self.thinking_level)
+        {
+            self.thinking_level = level;
         }
         *self != previous
     }
@@ -170,7 +174,7 @@ pub(crate) async fn summarize_chapter_with_templates(
     }
 
     let total_chunks = chunks.len();
-    let mut budget = MemoryRequestBudget::new(thinking_level);
+    let mut budget = MemoryRequestBudget::new(thinking_level, provider, model_name);
     let mut used_excerpts = false;
     let mut chunk_summaries = Vec::new();
     for (idx, chunk) in chunks.into_iter().enumerate() {
@@ -822,6 +826,37 @@ mod recovery_tests {
         meta.recent_chapters[0].summary.clear();
         assert_eq!(context_reconstruction_start(&meta, 10), Some(1));
     }
+
+    #[test]
+    fn token_limit_retry_keeps_default_thinking_level_unset() {
+        let mut budget = MemoryRequestBudget::new("default", "LM Studio", "test-model");
+        assert!(budget.adjust_for_limit(
+            &CompletionError::RequestTokenLimit("request too large".into()),
+            SUMMARY_COMPACT_MAX_TOKENS,
+        ));
+        assert_eq!(budget.max_tokens, SUMMARY_COMPACT_MAX_TOKENS);
+        assert_eq!(budget.thinking_level, "default");
+    }
+
+    #[test]
+    fn token_limit_retry_uses_provider_safe_lowest_level() {
+        for (provider, model, expected) in [
+            ("Google", "gemma-4-31b-it", "minimal"),
+            ("Google", "gemini-3.8-flash", "low"),
+            ("Cerebras", "gemma-4-31b", "none"),
+            ("Cerebras", "gpt-oss-120b", "low"),
+            ("Unsloth Desktop", "gemma-4-31b-it", "none"),
+            ("LM Studio", "qwen/qwen3.5-35b-a3b", "low"),
+        ] {
+            let mut budget = MemoryRequestBudget::new("high", provider, model);
+            assert!(budget.adjust_for_limit(
+                &CompletionError::RequestTokenLimit("request too large".into()),
+                SUMMARY_COMPACT_MAX_TOKENS,
+            ));
+            assert_eq!(budget.max_tokens, SUMMARY_COMPACT_MAX_TOKENS);
+            assert_eq!(budget.thinking_level, expected, "{} / {}", provider, model);
+        }
+    }
 }
 
 fn truncate_for_log(text: &str, max_chars: usize) -> String {
@@ -959,7 +994,7 @@ async fn update_continuity_memory(
     };
 
     let mut retry_feedback: Option<String> = None;
-    let mut budget = MemoryRequestBudget::new(thinking_level);
+    let mut budget = MemoryRequestBudget::new(thinking_level, provider, model_name);
 
     for attempt in 0..CONTINUITY_UPDATE_MAX_ATTEMPTS {
         let prompt = if let Some(feedback) = &retry_feedback {
