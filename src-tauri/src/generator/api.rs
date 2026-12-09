@@ -483,13 +483,19 @@ pub(crate) fn apply_thinking_level(
         apply_cerebras_thinking_level(body_map, model_name, level);
         return;
     }
-    if provider.eq_ignore_ascii_case("Ollama")
-        || provider.eq_ignore_ascii_case("Ollama Cloud")
-        || provider.eq_ignore_ascii_case("LM Studio")
-    {
-        // Ollama and LM Studio both read the OpenAI-compatible top-level
-        // `reasoning_effort`; the DeepSeek-specific `thinking` object is not a
-        // portable disable switch.
+    if provider.eq_ignore_ascii_case("Ollama") || provider.eq_ignore_ascii_case("Ollama Cloud") {
+        if level == "none" {
+            // Ollama disables thinking with its own `think` flag. Omit
+            // `reasoning_effort` for this request.
+            body_map.insert("think".to_string(), json!(false));
+        } else {
+            set_reasoning_effort(body_map, level);
+        }
+        return;
+    }
+    if provider.eq_ignore_ascii_case("LM Studio") {
+        // LM Studio applies the top-level `reasoning_effort`, including
+        // "none"; the DeepSeek-specific `thinking` object is not portable.
         set_reasoning_effort(body_map, level);
         return;
     }
@@ -502,8 +508,9 @@ pub(crate) fn apply_thinking_level(
         return;
     }
 
-    // OpenCode proxies provider-specific APIs. Keep its existing request
-    // shape until each upstream model family can be validated independently.
+    // OpenCode Go/Zen DeepSeek uses Chat Completions
+    // `thinking.type=disabled` and omits `reasoning_effort`. Keep this shape
+    // for other proxied models until each family is validated independently.
     if level == "none" {
         body_map.insert("thinking".to_string(), json!({ "type": "disabled" }));
     } else {
@@ -879,18 +886,50 @@ mod tests {
     }
 
     #[test]
-    fn none_thinking_level_uses_reasoning_effort_none_for_lm_studio_and_ollama() {
-        for provider in ["LM Studio", "Ollama", "Ollama Cloud"] {
+    fn lm_studio_none_uses_reasoning_effort_none() {
+        for level in ["none", "disable", "disabled"] {
+            let mut body = serde_json::Map::new();
+
+            apply_thinking_level(&mut body, "LM Studio", "qwen/qwen3.5-35b-a3b", level);
+
+            assert_eq!(
+                body.get("reasoning_effort"),
+                Some(&Value::String("none".to_string()))
+            );
+            assert!(!body.contains_key("thinking"));
+            assert!(!body.contains_key("think"));
+        }
+    }
+
+    #[test]
+    fn ollama_none_uses_think_false_without_reasoning_effort() {
+        for provider in ["Ollama", "Ollama Cloud"] {
             for level in ["none", "disable", "disabled"] {
                 let mut body = serde_json::Map::new();
 
                 apply_thinking_level(&mut body, provider, "qwen/qwen3.5-35b-a3b", level);
 
-                assert_eq!(
-                    body.get("reasoning_effort"),
-                    Some(&Value::String("none".to_string()))
-                );
+                assert_eq!(body.get("think"), Some(&Value::Bool(false)));
+                assert!(!body.contains_key("reasoning_effort"));
                 assert!(!body.contains_key("thinking"));
+            }
+        }
+    }
+
+    #[test]
+    fn opencode_deepseek_none_uses_thinking_disabled_without_reasoning_effort() {
+        for provider in ["OpenCode Go", "Zen"] {
+            for level in ["none", "disable", "disabled"] {
+                let mut body = serde_json::Map::new();
+
+                apply_thinking_level(&mut body, provider, "deepseek-v4-pro", level);
+
+                assert_eq!(
+                    body.get("thinking"),
+                    Some(&serde_json::json!({ "type": "disabled" }))
+                );
+                assert!(!body.contains_key("reasoning_effort"));
+                assert!(!body.contains_key("think"));
             }
         }
     }
